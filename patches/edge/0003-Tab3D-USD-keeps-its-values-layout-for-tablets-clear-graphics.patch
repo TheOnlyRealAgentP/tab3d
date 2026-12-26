@@ -1,0 +1,356 @@
+Tab3D: USD keeps its values, layout for tablets, clear graphics message
+
+- Export the C++ type records shared with USD and the other libraries. Android compares them by
+  address, so USD took Blender's values for unknown types and dropped them.
+- Set the environment before Blender's libraries load, and give USD's folder its ending slash.
+- Find the glTF compression libraries in the folder Android unpacks them to.
+- Render without denoising on processors without half floats, instead of failing.
+- Take the interface size from the screen, widen the properties column and move the modifier
+  wheel off the toolbar.
+- Say so when the graphics driver can't run Blender.
+
+
+diff --git a/intern/cycles/util/openimagedenoise.h b/intern/cycles/util/openimagedenoise.h
+index c69d28b8ca327c88350b58e79121773097a36214..570d5f6e56751b3750096b2c5c32dfb8217c8096 100644
+--- a/intern/cycles/util/openimagedenoise.h
++++ b/intern/cycles/util/openimagedenoise.h
+@@ -18,6 +18,11 @@ static inline bool openimagedenoise_supported()
+ #  if defined(__APPLE__)
+   /* Always supported through Accelerate framework BNNS. */
+   return true;
++#  elif defined(__ANDROID__)
++  /* Needs half floats (ARMv8.2), which older and cheaper devices lack. Render those without
++   * denoising rather than not at all. */
++  static const bool supported = oidnIsCPUDeviceSupported();
++  return supported;
+ #  elif defined(__aarch64__) || defined(_M_ARM64)
+   /* OIDN 2.2 and up supports ARM64 on Windows and Linux. */
+   return true;
+diff --git a/intern/ghost/intern/GHOST_SystemSDL.cc b/intern/ghost/intern/GHOST_SystemSDL.cc
+index 3ea95ca21de28aa810b7fc4b57703b03143fb9c8..d7752345d0245d9d4e2eebcfaa8578e123ace6e0 100644
+--- a/intern/ghost/intern/GHOST_SystemSDL.cc
++++ b/intern/ghost/intern/GHOST_SystemSDL.cc
+@@ -1601,6 +1601,37 @@ uint64_t GHOST_SystemSDL::getMilliSeconds() const
+   return SDL_GetTicks();
+ }
+ 
++GHOST_TSuccess GHOST_SystemSDL::showMessageBox(const char *title,
++                                               const char *message,
++                                               const char *help_label,
++                                               const char *continue_label,
++                                               const char *link,
++                                               GHOST_DialogOptions dialog_options) const
++{
++  SDL_MessageBoxButtonData buttons[2] = {
++      {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT,
++       0,
++       continue_label},
++      {0, 1, help_label},
++  };
++  SDL_MessageBoxData data = {};
++  data.flags = (dialog_options & GHOST_DialogError) ? SDL_MESSAGEBOX_ERROR :
++                                                      SDL_MESSAGEBOX_WARNING;
++  data.title = title;
++  data.message = message;
++  data.numbuttons = (link && link[0]) ? 2 : 1;
++  data.buttons = buttons;
++
++  int pressed = 0;
++  if (!SDL_ShowMessageBox(&data, &pressed)) {
++    return GHOST_kFailure;
++  }
++  if (pressed == 1) {
++    SDL_OpenURL(link);
++  }
++  return GHOST_kSuccess;
++}
++
+ #ifdef __ANDROID__
+ /* Declared by the window manager, which cannot include GHOST's private headers: Python's
+  * `webbrowser` finds no browser on Android, so `WM_OT_platform_url_open` comes here. */
+diff --git a/intern/ghost/intern/GHOST_SystemSDL.hh b/intern/ghost/intern/GHOST_SystemSDL.hh
+index 50e37469cc6b55c65e767351a34d56c34d053802..66fcab9147eb7c278ee0b03fc2744084011179b6 100644
+--- a/intern/ghost/intern/GHOST_SystemSDL.hh
++++ b/intern/ghost/intern/GHOST_SystemSDL.hh
+@@ -45,6 +45,13 @@ class GHOST_SystemSDL : public GHOST_System {
+ 
+   uint64_t getMilliSeconds() const override;
+ 
++  GHOST_TSuccess showMessageBox(const char *title,
++                                const char *message,
++                                const char *help_label,
++                                const char *continue_label,
++                                const char *link,
++                                GHOST_DialogOptions dialog_options) const override;
++
+   uint8_t getNumDisplays() const override;
+ 
+   GHOST_TSuccess getCursorPosition(int32_t &x, int32_t &y) const override;
+diff --git a/intern/ghost/intern/GHOST_WindowSDL.cc b/intern/ghost/intern/GHOST_WindowSDL.cc
+index fb8c66b434ab5889983885af9acfc760e300a002..4ed63597dbe1e7f83c5664294e93c18738a281e4 100644
+--- a/intern/ghost/intern/GHOST_WindowSDL.cc
++++ b/intern/ghost/intern/GHOST_WindowSDL.cc
+@@ -15,6 +15,7 @@
+ #  include "GHOST_ContextVK.hh"
+ #endif
+ 
++#include <algorithm>
+ #include <cassert>
+ #include <cstdlib>
+ 
+@@ -698,7 +699,20 @@ uint16_t GHOST_WindowSDL::getDPIHint()
+     const int v = value ? atoi(value) : 1;
+     return (v >= 1 && v <= 4) ? v : 1;
+   }();
+-  return uint16_t(240 / divisor);
++  /* Android's density is meant for phone apps with a few big controls. Take three quarters of it,
++   * and never so much that the long side of the screen holds less than 1400 units of interface,
++   * or editors get too narrow for their own buttons. */
++  float dpi = 180.0f;
++  const SDL_DisplayID android_display = SDL_GetPrimaryDisplay();
++  const float density = SDL_GetDisplayContentScale(android_display);
++  if (density > 0.0f) {
++    dpi = density * 160.0f * 0.75f;
++  }
++  if (const SDL_DisplayMode *mode = SDL_GetCurrentDisplayMode(android_display)) {
++    const float long_side = std::max(mode->w, mode->h) * std::max(mode->pixel_density, 1.0f);
++    dpi = std::min(dpi, long_side / 1400.0f * 96.0f);
++  }
++  return uint16_t(std::clamp(dpi, 110.0f, 280.0f) / divisor);
+ #endif
+ 
+   SDL_DisplayID display_id = SDL_GetDisplayForWindow(sdl_win_);
+diff --git a/release/android/app/src/main/java/org/blender/blender/BlenderActivity.java b/release/android/app/src/main/java/org/blender/blender/BlenderActivity.java
+index 444d69801b2973fdc8d3a4c6398d30f12cbcd281..c2d39706a203160460499e0ae447cdbf41396432 100644
+--- a/release/android/app/src/main/java/org/blender/blender/BlenderActivity.java
++++ b/release/android/app/src/main/java/org/blender/blender/BlenderActivity.java
+@@ -49,6 +49,21 @@ public class BlenderActivity extends SDLActivity {
+         };
+     }
+ 
++    /**
++     * The environment has to be there before Blender's libraries load, since USD reads its folder
++     * while it is being loaded. Where ARM code runs translated, as in the emulator, it has an
++     * environment of its own, which only SDL's native side reaches.
++     */
++    @Override
++    public void loadLibraries() {
++        for (String library : getLibraries()) {
++            System.loadLibrary(library);
++            if (library.equals("SDL3")) {
++                nativeEnv.forEach(SDLActivity::nativeSetenv);
++            }
++        }
++    }
++
+     @Override
+     protected String[] getArguments() {
+         /* Utility hook to pass command-line start-up arguments via ADB.
+@@ -265,13 +280,15 @@ public class BlenderActivity extends SDLActivity {
+              * replaced by a NativeActivity property access, or direct access to the APK assets which
+              * would remove the need for extraction altogether. */
+             setNativeEnv("BLENDER_ANDROID_EXTRACT_DIR", extractDir.getAbsolutePath());
++            setNativeEnv("BLENDER_ANDROID_LIBRARY_DIR", getApplicationInfo().nativeLibraryDir);
+ 
+             /* USD and MaterialX look for their schema files next to their libraries, which on Android
+              * is a folder that can only hold libraries. */
+             File[] versions = extractDir.listFiles(File::isDirectory);
+             if (versions != null && versions.length == 1) {
+                 File data = new File(versions[0], "datafiles");
+-                setNativeEnv("PXR_PLUGINPATH_NAME", new File(data, "usd").getAbsolutePath());
++                /* The slash at the end matters: without it USD takes the folder for a file. */
++                setNativeEnv("PXR_PLUGINPATH_NAME", new File(data, "usd").getAbsolutePath() + "/");
+                 setNativeEnv("PXR_MTLX_STDLIB_SEARCH_PATHS",
+                           new File(data, "materialx/libraries").getAbsolutePath());
+             }
+@@ -301,12 +318,6 @@ public class BlenderActivity extends SDLActivity {
+         }
+ 
+         super.onCreate(savedInstanceState);
+-
+-        /* Where Android translates the libraries from another processor type, these have an environment
+-         * of their own, which can only be reached through them. The main thread starts later. */
+-        if (!mBrokenLibraries) {
+-            nativeEnv.forEach(SDLActivity::nativeSetenv);
+-        }
+     }
+ 
+     private final Map<String, String> nativeEnv = new LinkedHashMap<>();
+diff --git a/scripts/addons_core/io_scene_gltf2/io/com/library.py b/scripts/addons_core/io_scene_gltf2/io/com/library.py
+index 60a58d6a54dc1b79490491325811f763e3a3f32a..6d85b679790d7971b63254c4a5f7dfef9cbfce0e 100644
+--- a/scripts/addons_core/io_scene_gltf2/io/com/library.py
++++ b/scripts/addons_core/io_scene_gltf2/io/com/library.py
+@@ -22,7 +22,10 @@ def dll_path(lib_name, lib_display_name) -> Path | None:
+         # Linux, BSD & other UNIX-like systems.
+         library_name = 'lib{}.so'.format(lib_name)
+ 
+-    if (system_libs := bpy.utils.resource_path('SYSTEM_LIBS')):
++    if (android_libs := os.environ.get('BLENDER_ANDROID_LIBRARY_DIR')):
++        # Android only loads libraries from the folder it unpacked them to.
++        base = android_libs
++    elif (system_libs := bpy.utils.resource_path('SYSTEM_LIBS')):
+         # System installs place the library beside the add-on, under the system-libs path.
+         base = os.path.join(system_libs, 'scripts', 'addons_core', 'io_scene_gltf2')
+     elif local := bpy.utils.resource_path('LOCAL'):
+diff --git a/source/blender/blenloader/intern/versioning_defaults.cc b/source/blender/blenloader/intern/versioning_defaults.cc
+index 7f83012ea879919c7af571b8fccd82e586a02862..901e806c6aefb9d99b6c06f0b320484752d70d20 100644
+--- a/source/blender/blenloader/intern/versioning_defaults.cc
++++ b/source/blender/blenloader/intern/versioning_defaults.cc
+@@ -86,10 +86,48 @@ static bool blo_is_builtin_template(const char *app_template)
+                                     N_("Video_Editing")));
+ }
+ 
++#ifdef __ANDROID__
++/** The interface is drawn larger for fingers, which leaves the properties column too narrow to
++ * show the values in its number fields. Give it a bit over a quarter of the screen. */
++static void blo_update_defaults_screen_tablet(bScreen *screen)
++{
++  int width = 0;
++  for (ScrVert &vert : screen->vertbase) {
++    width = std::max(width, int(vert.vec.x));
++  }
++  for (ScrArea &area : screen->areabase) {
++    if (area.spacetype != SPACE_PROPERTIES || area.v4->vec.x != width) {
++      continue;
++    }
++    const int left = area.v1->vec.x;
++    const int left_new = width - int(width * 0.27f);
++    if (left <= left_new) {
++      break;
++    }
++    /* Leave screens alone that have another edge in the way. */
++    for (const ScrVert &vert : screen->vertbase) {
++      if (vert.vec.x >= left_new && vert.vec.x < left) {
++        return;
++      }
++    }
++    for (ScrVert &vert : screen->vertbase) {
++      if (vert.vec.x == left) {
++        vert.vec.x = left_new;
++      }
++    }
++    break;
++  }
++}
++#endif
++
+ static void blo_update_defaults_screen(bScreen *screen,
+                                        const char *app_template,
+                                        const char *workspace_name)
+ {
++#ifdef __ANDROID__
++  blo_update_defaults_screen_tablet(screen);
++#endif
++
+   /* For all app templates. */
+   for (ScrArea &area : screen->areabase) {
+     for (ARegion &region : area.regionbase) {
+diff --git a/source/blender/nodes/composite/nodes/node_composite_denoise.cc b/source/blender/nodes/composite/nodes/node_composite_denoise.cc
+index bf4735a2b74074debe235448f8c370f1131af507..5ff9da1eca93735d2ccfcc3bfacde3dca146b571 100644
+--- a/source/blender/nodes/composite/nodes/node_composite_denoise.cc
++++ b/source/blender/nodes/composite/nodes/node_composite_denoise.cc
+@@ -106,6 +106,10 @@ static bool is_oidn_supported()
+ #  if defined(__APPLE__)
+   /* Always supported through Accelerate framework BNNS. */
+   return true;
++#  elif defined(__ANDROID__)
++  /* Needs half floats (ARMv8.2), which older and cheaper devices lack. */
++  static const bool supported = oidnIsCPUDeviceSupported();
++  return supported;
+ #  elif defined(__aarch64__) || defined(_M_ARM64)
+   /* OIDN 2.2 and up supports ARM64 on Windows and Linux. */
+   return true;
+diff --git a/source/blender/windowmanager/intern/wm_modifier_wheel.cc b/source/blender/windowmanager/intern/wm_modifier_wheel.cc
+index c8bf43ca962a5442941067031578413c8953a52f..9bd06d99caf4f43f08109db51b44280e3dc12857 100644
+--- a/source/blender/windowmanager/intern/wm_modifier_wheel.cc
++++ b/source/blender/windowmanager/intern/wm_modifier_wheel.cc
+@@ -64,7 +64,9 @@ static void wheel_clamp(wmWindow *win)
+   const int2 size = WM_window_native_pixel_size(win);
+   const float radius = wheel_radius(wheel);
+   if (wheel.center[0] < 0.0f) {
+-    wheel.center[0] = wheel.center[1] = radius + UI_UNIT_X;
++    /* Beside the toolbar and above the timeline, so it starts without covering either. */
++    wheel.center[0] = radius + 3.5f * UI_UNIT_X;
++    wheel.center[1] = radius + 5.5f * UI_UNIT_X;
+   }
+   for (int i = 0; i < 2; i++) {
+     const float margin = std::min(radius + 0.25f * UI_UNIT_X, size[i] * 0.5f);
+diff --git a/source/blender/windowmanager/intern/wm_window.cc b/source/blender/windowmanager/intern/wm_window.cc
+index e60294dc583ffd544e29a35550e20c3e332f3b7d..21187c6f47f398bdd908b3a8406d950fd5cfbbcd 100644
+--- a/source/blender/windowmanager/intern/wm_window.cc
++++ b/source/blender/windowmanager/intern/wm_window.cc
+@@ -1002,6 +1002,22 @@ static void wm_window_ensure_eventstate(wmWindow *win)
+ 
+ static bool wm_window_update_size_position(wmWindow *win);
+ 
++#ifdef __ANDROID__
++/** There is no console to read on Android, so tell the user and leave cleanly. */
++[[noreturn]] static void wm_window_graphics_unsupported()
++{
++  WM_ghost_show_message_box(
++      "Graphics driver not supported",
++      "Blender draws with Vulkan 1.2, and this device's graphics driver doesn't offer all of it.\n\n"
++      "A system update may bring a newer driver.",
++      "",
++      "Close",
++      "",
++      GHOST_DialogError);
++  exit(EXIT_FAILURE);
++}
++#endif
++
+ /* Belongs to below. */
+ static void wm_window_ghostwindow_add(wmWindowManager *wm,
+                                       const char *title,
+@@ -1022,6 +1038,11 @@ static void wm_window_ghostwindow_add(wmWindowManager *wm,
+   }
+ 
+   GPUBackendType gpu_backend = GPU_backend_type_selection_get();
++#ifdef __ANDROID__
++  if (gpu_backend == GPU_BACKEND_NONE) {
++    wm_window_graphics_unsupported();
++  }
++#endif
+   gpu_settings.context_type = wm_ghost_drawing_context_type(gpu_backend);
+   gpu_settings.preferred_device = GPU_backend_preferred_device_get();
+   if (GPU_backend_vsync_is_overridden()) {
+diff --git a/source/creator/symbols_unix.map b/source/creator/symbols_unix.map
+index 2c923696765cdcbe7d3b61f8903a24f28e2e1087..9d48cf7330503a145117a6301a8df280b4941a87 100644
+--- a/source/creator/symbols_unix.map
++++ b/source/creator/symbols_unix.map
+@@ -52,6 +52,35 @@ global:
+   /* Needed on FreeBSD. Uses wildcard to avoid linker error when symbols are not found. */
+   __progname*;
+   environ*;
++  /* Type records shared with the libraries Blender links to. Android's C++ library compares types by
++   * the address of these records. With a hidden copy here, USD takes our GfVec3d or TfToken for an
++   * unknown type and drops the value, and exceptions thrown by a library are never caught. */
++  _ZTI*pxrBlender*;
++  _ZTS*pxrBlender*;
++  _ZTI*OpenImageIO*;
++  _ZTS*OpenImageIO*;
++  _ZTI*OpenColorIO*;
++  _ZTS*OpenColorIO*;
++  _ZTI*openvdb*;
++  _ZTS*openvdb*;
++  _ZTI*MaterialX*;
++  _ZTS*MaterialX*;
++  _ZTI*Imath_*;
++  _ZTS*Imath_*;
++  _ZTI*Imf_*;
++  _ZTS*Imf_*;
++  _ZTI*Iex_*;
++  _ZTS*Iex_*;
++  _ZTI*Alembic*;
++  _ZTS*Alembic*;
++  _ZTI*OSL*;
++  _ZTS*OSL*;
++  _ZTI*oidn*;
++  _ZTS*oidn*;
++  _ZTI*embree*;
++  _ZTS*embree*;
++  _ZTI*tbb*;
++  _ZTS*tbb*;
+ local:
+   *;
+ };

@@ -1,0 +1,41 @@
+Tab3D: no modifier wheel under the on-screen keyboard, no false OpenGL message
+
+
+diff --git a/source/blender/gpu/intern/gpu_context.cc b/source/blender/gpu/intern/gpu_context.cc
+index 889a85a54f4cd524945d81d4676fa46ea08ba660..d85b00af93f7f0ae285c6fb74a697b4070940153 100644
+--- a/source/blender/gpu/intern/gpu_context.cc
++++ b/source/blender/gpu/intern/gpu_context.cc
+@@ -512,7 +512,10 @@ bool GPU_backend_type_selection_detect()
+       }
+       return true;
+     }
++#ifndef __ANDROID__
++    /* Android builds only have Vulkan, so there was nothing to fall back from. */
+     G.f |= G_FLAG_GPU_BACKEND_FALLBACK;
++#endif
+   }
+ 
+   GPU_backend_type_selection_set(GPU_BACKEND_NONE);
+diff --git a/source/blender/windowmanager/intern/wm_modifier_wheel.cc b/source/blender/windowmanager/intern/wm_modifier_wheel.cc
+index 9bd06d99caf4f43f08109db51b44280e3dc12857..ae87071c5ec1398b41a95eafee688969dfddfd90 100644
+--- a/source/blender/windowmanager/intern/wm_modifier_wheel.cc
++++ b/source/blender/windowmanager/intern/wm_modifier_wheel.cc
+@@ -113,7 +113,8 @@ static rctf wheel_button_rect(const Wheel &wheel, const Button button)
+ 
+ static Button wheel_hit_test(const Wheel &wheel, const int xy[2])
+ {
+-  if (!wheel.enabled) {
++  /* The on-screen keyboard has these keys itself and needs the room. */
++  if (!wheel.enabled || WM_virtual_keyboard_is_open(nullptr)) {
+     return Button::None;
+   }
+   for (const Button button : {Button::Handle,
+@@ -500,7 +501,7 @@ static void wheel_draw_button(const Wheel &wheel, const Button button, const int
+ void wm_modifier_wheel_draw(wmWindow *win)
+ {
+   const Wheel &wheel = win->runtime->modifier_wheel;
+-  if (!wheel.enabled) {
++  if (!wheel.enabled || WM_virtual_keyboard_is_open(win)) {
+     return;
+   }
+   wheel_clamp(win);

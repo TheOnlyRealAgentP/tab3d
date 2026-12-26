@@ -1,0 +1,423 @@
+Tab3D: S Pen tilt and every pen point, palm rejection, trackpad gestures, 120 Hz, DeX
+
+SDL reports neither tilt nor the points between two frames on Android, and
+fractional wheel steps were rounded to nothing. The modifier wheel hides
+while a keyboard is attached.
+
+
+diff --git a/intern/ghost/intern/GHOST_SystemSDL.cc b/intern/ghost/intern/GHOST_SystemSDL.cc
+index 4cdc17e417feb17358a2eb86a8ccfeca3ea081da..ad3dcaf2a4a08bec32b9ccec79cb7505b6f616a1 100644
+--- a/intern/ghost/intern/GHOST_SystemSDL.cc
++++ b/intern/ghost/intern/GHOST_SystemSDL.cc
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cassert>
+ #include <cmath>
+ #include <cstring>
+@@ -32,6 +33,46 @@
+ #include "GHOST_EventTrackpad.hh"
+ #include "GHOST_EventWheel.hh"
+ 
++#ifdef __ANDROID__
++#  include <jni.h>
++
++/* What SDL cannot report on Android, set from the Java side on its own thread. */
++static std::atomic<float> android_pen_tilt_x = 0.0f;
++static std::atomic<float> android_pen_tilt_y = 0.0f;
++static std::atomic<bool> android_has_keyboard = false;
++
++extern "C" JNIEXPORT void JNICALL Java_org_blender_blender_BlenderSurface_nativePenTilt(
++    JNIEnv * /*env*/, jclass /*cls*/, jfloat x, jfloat y)
++{
++  android_pen_tilt_x = std::clamp(x / 90.0f, -1.0f, 1.0f);
++  android_pen_tilt_y = std::clamp(y / 90.0f, -1.0f, 1.0f);
++}
++
++extern "C" JNIEXPORT void JNICALL Java_org_blender_blender_BlenderActivity_nativeHasKeyboard(
++    JNIEnv * /*env*/, jclass /*cls*/, jboolean has_keyboard)
++{
++  if (android_has_keyboard.exchange(has_keyboard) == bool(has_keyboard)) {
++    return;
++  }
++  /* Draw again, since on-screen keys come or go. */
++  int num = 0;
++  if (SDL_Window **windows = SDL_GetWindows(&num)) {
++    if (num > 0) {
++      SDL_Event event = {};
++      event.type = SDL_EVENT_WINDOW_EXPOSED;
++      event.window.windowID = SDL_GetWindowID(windows[0]);
++      SDL_PushEvent(&event);
++    }
++    SDL_free(windows);
++  }
++}
++
++bool GHOST_AndroidHasKeyboard()
++{
++  return android_has_keyboard;
++}
++#endif
++
+ GHOST_SystemSDL::GHOST_SystemSDL() : GHOST_System()
+ {
+ #ifdef __ANDROID__
+@@ -635,6 +676,11 @@ void GHOST_SystemSDL::processTouchEvent(const SDL_TouchFingerEvent &sdl_sub_evt)
+     if (find_touch() != active_touches_.end()) {
+       return;
+     }
++    /* The hand that holds the pen rests on the screen while drawing, and leaves it a little later. */
++    constexpr uint64_t palm_timeout_ms = 150;
++    if (pen_is_down_ || (pen_up_time_ms_ && event_ms < pen_up_time_ms_ + palm_timeout_ms)) {
++      return;
++    }
+     if (active_touches_.empty()) {
+       primary_touch_window_id_ = sdl_sub_evt.windowID;
+       multi_finger_tap_start_time_ms_ = event_ms;
+@@ -1026,6 +1072,9 @@ void GHOST_SystemSDL::processPenEvent(const SDL_Event &sdl_event)
+       }
+     }
+     tablet = {};
++#ifdef __ANDROID__
++    pen_is_down_ = false;
++#endif
+     return;
+   }
+ 
+@@ -1037,6 +1086,28 @@ void GHOST_SystemSDL::processPenEvent(const SDL_Event &sdl_event)
+ 
+ #ifdef __ANDROID__
+   use_touch_cursor_position_ = false;
++  tablet.Xtilt = android_pen_tilt_x;
++  tablet.Ytilt = android_pen_tilt_y;
++  if (sdl_event.type == SDL_EVENT_PEN_DOWN) {
++    /* A palm that landed before the pen must not go on dragging or zooming. */
++    for (const TouchPoint &touch : std::vector<TouchPoint>(active_touches_)) {
++      SDL_TouchFingerEvent cancel = {};
++      cancel.type = SDL_EVENT_FINGER_CANCELED;
++      cancel.timestamp = sdl_event.ptouch.timestamp;
++      cancel.touchID = touch.touch_id;
++      cancel.fingerID = touch.finger_id;
++      cancel.x = touch.x;
++      cancel.y = touch.y;
++      cancel.windowID = sdl_event.ptouch.windowID;
++      processTouchEvent(cancel);
++    }
++    use_touch_cursor_position_ = false;
++    pen_is_down_ = true;
++  }
++  else if (sdl_event.type == SDL_EVENT_PEN_UP) {
++    pen_is_down_ = false;
++    pen_up_time_ms_ = SDL_NS_TO_MS(sdl_event.ptouch.timestamp);
++  }
+ #endif
+ 
+   int x_win, y_win;
+@@ -1324,13 +1395,15 @@ void GHOST_SystemSDL::processEvent(SDL_Event *sdl_event)
+       GHOST_WindowSDL *window = findGhostWindow(
+           SDL_GetWindowFromID_fallback(sdl_sub_evt.windowID));
+       assert(window != nullptr);
+-      if (sdl_sub_evt.x != 0.0f) {
+-        g_event = std::make_unique<GHOST_EventWheel>(
+-            event_ms, window, GHOST_kEventWheelAxisHorizontal, int(sdl_sub_evt.x));
++      /* Whole steps that SDL sums up: trackpads and fine wheels move in fractions, which would each
++       * be rounded down to nothing. */
++      if (sdl_sub_evt.integer_x != 0) {
++        pushEvent(std::make_unique<GHOST_EventWheel>(
++            event_ms, window, GHOST_kEventWheelAxisHorizontal, sdl_sub_evt.integer_x));
+       }
+-      else if (sdl_sub_evt.y != 0.0f) {
++      if (sdl_sub_evt.integer_y != 0) {
+         g_event = std::make_unique<GHOST_EventWheel>(
+-            event_ms, window, GHOST_kEventWheelAxisVertical, int(sdl_sub_evt.y));
++            event_ms, window, GHOST_kEventWheelAxisVertical, sdl_sub_evt.integer_y);
+       }
+       break;
+     }
+diff --git a/intern/ghost/intern/GHOST_SystemSDL.hh b/intern/ghost/intern/GHOST_SystemSDL.hh
+index 66fcab9147eb7c278ee0b03fc2744084011179b6..cf2ded2857b044531b44bb8c5b08072ddcd08070 100644
+--- a/intern/ghost/intern/GHOST_SystemSDL.hh
++++ b/intern/ghost/intern/GHOST_SystemSDL.hh
+@@ -98,6 +98,11 @@ class GHOST_SystemSDL : public GHOST_System {
+   void processPenEvent(const SDL_Event &sdl_event);
+ 
+   GHOST_TabletData pen_tablet_data_ = {};
++#ifdef __ANDROID__
++  /** The pen tip is on the screen: fingers landing now are the drawing hand. */
++  bool pen_is_down_ = false;
++  uint64_t pen_up_time_ms_ = 0;
++#endif
+ 
+ #ifdef __ANDROID__
+   void processTouchEvent(const SDL_TouchFingerEvent &sdl_sub_evt);
+diff --git a/release/android/app/src/main/AndroidManifest.xml b/release/android/app/src/main/AndroidManifest.xml
+index 650ecee7cb58205b9f601195a37d57d45e67580a..3ead742066d08278461784c98aa61c64b9018098 100644
+--- a/release/android/app/src/main/AndroidManifest.xml
++++ b/release/android/app/src/main/AndroidManifest.xml
+@@ -40,7 +40,8 @@
+                   android:alwaysRetainTaskState="true"
+                   android:launchMode="singleTask"
+                   android:screenOrientation="userLandscape"
+-                  android:configChanges="layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|density"
++                  android:configChanges="layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|density|touchscreen|colorMode"
++                  android:resizeableActivity="true"
+                   android:preferMinimalPostProcessing="true"
+                   android:exported="false"/>
+ 
+diff --git a/release/android/app/src/main/java/org/blender/blender/BlenderActivity.java b/release/android/app/src/main/java/org/blender/blender/BlenderActivity.java
+index c2d39706a203160460499e0ae447cdbf41396432..8c95d20aa3079c98522f700deef14235677e0157 100644
+--- a/release/android/app/src/main/java/org/blender/blender/BlenderActivity.java
++++ b/release/android/app/src/main/java/org/blender/blender/BlenderActivity.java
+@@ -3,6 +3,7 @@ package org.blender.blender;
+ import android.app.ActivityManager;
+ import android.content.Context;
+ import android.content.pm.ApplicationInfo;
++import android.content.res.Configuration;
+ import android.content.Intent;
+ import android.database.Cursor;
+ import android.net.Uri;
+@@ -14,6 +15,7 @@ import java.util.Map;
+ import java.util.LinkedHashMap;
+ import android.system.ErrnoException;
+ import android.util.Log;
++import android.view.Display;
+ import android.view.View;
+ import android.view.WindowManager;
+ 
+@@ -265,6 +267,52 @@ public class BlenderActivity extends SDLActivity {
+         }
+     }
+ 
++    /** Ask for the fastest screen mode at the current resolution, 120 Hz on most drawing tablets. */
++    private void requestFastestDisplayMode() {
++        Display display = getWindowManager().getDefaultDisplay();
++        Display.Mode current = display.getMode();
++        Display.Mode best = current;
++        for (Display.Mode mode : display.getSupportedModes()) {
++            if (mode.getPhysicalWidth() == current.getPhysicalWidth()
++                && mode.getPhysicalHeight() == current.getPhysicalHeight()
++                && mode.getRefreshRate() > best.getRefreshRate())
++            {
++                best = mode;
++            }
++        }
++        WindowManager.LayoutParams attributes = getWindow().getAttributes();
++        if (attributes.preferredDisplayModeId != best.getModeId()) {
++            attributes.preferredDisplayModeId = best.getModeId();
++            getWindow().setAttributes(attributes);
++        }
++    }
++
++    /** Tells Blender whether a real keyboard is there, so that the on-screen keys can step aside. */
++    private static native void nativeHasKeyboard(boolean hasKeyboard);
++
++    private void updateKeyboard(Configuration configuration) {
++        if (SDLActivity.mBrokenLibraries) {
++            return;
++        }
++        nativeHasKeyboard(configuration.keyboard == Configuration.KEYBOARD_QWERTY
++                          && configuration.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO);
++    }
++
++    @Override
++    public void onConfigurationChanged(Configuration newConfig) {
++        super.onConfigurationChanged(newConfig);
++        updateKeyboard(newConfig);
++        /* The window can have moved to another screen, as with DeX. */
++        requestFastestDisplayMode();
++    }
++
++    @Override
++    protected void onResume() {
++        super.onResume();
++        requestFastestDisplayMode();
++        updateKeyboard(getResources().getConfiguration());
++    }
++
+     @Override
+     protected void onCreate(Bundle savedInstanceState) {
+         try {
+diff --git a/release/android/app/src/main/java/org/blender/blender/BlenderSurface.java b/release/android/app/src/main/java/org/blender/blender/BlenderSurface.java
+index 54b1e636c5bcf51faf63767f1573f37f8a7e2bf4..732d983ba7e7560abd12dafe831bd3c2f9f31ef0 100644
+--- a/release/android/app/src/main/java/org/blender/blender/BlenderSurface.java
++++ b/release/android/app/src/main/java/org/blender/blender/BlenderSurface.java
+@@ -2,7 +2,9 @@ package org.blender.blender;
+ 
+ import android.content.Context;
+ import android.graphics.Matrix;
++import android.os.Build;
+ import android.view.MotionEvent;
++import android.view.InputDevice;
+ import android.view.View;
+ 
+ import org.libsdl.app.SDLActivity;
+@@ -27,6 +29,7 @@ public class BlenderSurface extends SDLSurface {
+ 
+         final View.OnGenericMotionListener sdlListener = SDLActivity.getMotionListener();
+         setOnGenericMotionListener((v, event) -> {
++            sendPenTilt(event);
+             MotionEvent scaled = scaledEvent(event);
+             try {
+                 return sdlListener.onGenericMotion(v, scaled);
+@@ -57,8 +60,64 @@ public class BlenderSurface extends SDLSurface {
+         }
+     }
+ 
++    /** Pen tilt in degrees, left to right and top to bottom. SDL has no way to report it on Android. */
++    private static native void nativePenTilt(float x, float y);
++
++    private static void sendPenTilt(MotionEvent event) {
++        int index = event.getActionIndex();
++        int tool = event.getToolType(index);
++        if (tool != MotionEvent.TOOL_TYPE_STYLUS && tool != MotionEvent.TOOL_TYPE_ERASER) {
++            return;
++        }
++        double tilt = event.getAxisValue(MotionEvent.AXIS_TILT, index);
++        double orientation = event.getAxisValue(MotionEvent.AXIS_ORIENTATION, index);
++        double r = Math.sin(tilt);
++        double z = Math.cos(tilt);
++        nativePenTilt((float) Math.toDegrees(Math.atan2(Math.sin(-orientation) * r, z)),
++                      (float) Math.toDegrees(Math.atan2(Math.cos(-orientation) * r, z)));
++    }
++
++    /** MotionEvent.CLASSIFICATION_TWO_FINGER_SWIPE, from Android 14. */
++    private static final int TWO_FINGER_SWIPE = 3;
++    private boolean trackpadSwipe = false;
++
++    /**
++     * Two fingers on a trackpad, such as the one in Samsung's keyboard covers, arrive as a single
++     * dragging finger. Hand them on as the two fingers they are, so they scroll and orbit as on
++     * the screen instead of dragging whatever is under the pointer.
++     */
++    private boolean onTrackpadSwipe(MotionEvent event) {
++        int action = event.getActionMasked();
++        if (action == MotionEvent.ACTION_DOWN) {
++            trackpadSwipe = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
++                && event.isFromSource(InputDevice.SOURCE_MOUSE)
++                && event.getClassification() == TWO_FINGER_SWIPE;
++        }
++        if (!trackpadSwipe || getWidth() < 2 || getHeight() < 2) {
++            return false;
++        }
++        float gap = 40.0f * getResources().getDisplayMetrics().density;
++        for (int finger = 0; finger < 2; finger++) {
++            SDLActivity.onNativeTouch(event.getDeviceId(), finger, action,
++                                      (event.getX() + (finger == 0 ? -gap : gap)) / (getWidth() - 1),
++                                      event.getY() / (getHeight() - 1), 1.0f);
++        }
++        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
++            trackpadSwipe = false;
++        }
++        return true;
++    }
++
+     @Override
+     public boolean onTouch(View v, MotionEvent event) {
++        if (onTrackpadSwipe(event)) {
++            return true;
++        }
++        if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
++            /* Deliver this stroke's points as they come instead of once per frame. */
++            requestUnbufferedDispatch(event);
++        }
++        sendPenTilt(event);
+         MotionEvent scaled = scaledEvent(event);
+         try {
+             return super.onTouch(v, scaled);
+diff --git a/release/android/app/src/main/java/org/libsdl/app/SDLSurface.java b/release/android/app/src/main/java/org/libsdl/app/SDLSurface.java
+index 1579b7334539a204df3dff2a1bb2c4056d1020cb..8e72be349bb3b588e6f4c0aeab58e51e8f6c599c 100644
+--- a/release/android/app/src/main/java/org/libsdl/app/SDLSurface.java
++++ b/release/android/app/src/main/java/org/libsdl/app/SDLSurface.java
+@@ -284,6 +284,15 @@ public class SDLSurface extends SurfaceView implements SurfaceHolder.Callback,
+                     buttonState |= 0x08;
+                 }
+ 
++                // Android gathers the pen's points between two frames into one event: pass all of them on.
++                if (action == MotionEvent.ACTION_MOVE) {
++                    int penType = SDLActivity.getMotionListener().getPenDeviceType(event.getDevice());
++                    for (int h = 0; h < event.getHistorySize(); h++) {
++                        SDLActivity.onNativePen(pointerId, penType, buttonState, action, event.getHistoricalX(i, h),
++                                                event.getHistoricalY(i, h), Math.min(1.0f, event.getHistoricalPressure(i, h)));
++                    }
++                }
++
+                 SDLActivity.onNativePen(pointerId, SDLActivity.getMotionListener().getPenDeviceType(event.getDevice()), buttonState, action, x, y, p);
+             } else { // MotionEvent.TOOL_TYPE_FINGER or MotionEvent.TOOL_TYPE_UNKNOWN
+                 pointerId = event.getPointerId(i);
+diff --git a/source/blender/windowmanager/intern/wm_modifier_wheel.cc b/source/blender/windowmanager/intern/wm_modifier_wheel.cc
+index cc1b39cf579c65d359d81d06cd6564b5ed790971..4f2c0b0f0c44fb3664907da38a2d5946cb70d93a 100644
+--- a/source/blender/windowmanager/intern/wm_modifier_wheel.cc
++++ b/source/blender/windowmanager/intern/wm_modifier_wheel.cc
+@@ -39,11 +39,28 @@
+ #include "wm_modifier_wheel.hh"
+ #include "wm_window.hh"
+ 
++#ifdef __ANDROID__
++/* GHOST_SystemSDL.cc */
++bool GHOST_AndroidHasKeyboard();
++#endif
++
+ namespace blender {
+ 
+ using Wheel = bke::WindowRuntime::ModifierWheel;
+ using Button = Wheel::Button;
+ 
++/** Switched on by hand although a keyboard is attached. */
++static bool show_with_keyboard = false;
++
++static bool wheel_hidden_by_keyboard()
++{
++#ifdef __ANDROID__
++  return GHOST_AndroidHasKeyboard() && !show_with_keyboard;
++#else
++  return false;
++#endif
++}
++
+ static constexpr float wheel_scale = 0.9f;
+ 
+ static void wheel_redraw(wmWindow *win)
+@@ -114,7 +131,7 @@ static rctf wheel_button_rect(const Wheel &wheel, const Button button)
+ static Button wheel_hit_test(const Wheel &wheel, const int xy[2])
+ {
+   /* The on-screen keyboard has these keys itself and needs the room. */
+-  if (!wheel.enabled || WM_virtual_keyboard_is_open(nullptr)) {
++  if (!wheel.enabled || wheel_hidden_by_keyboard() || WM_virtual_keyboard_is_open(nullptr)) {
+     return Button::None;
+   }
+   for (const Button button : {Button::Handle,
+@@ -397,7 +414,7 @@ void wm_modifier_wheel_popup(bContext *C, wmWindow *win, const int xy[2])
+ {
+   const Wheel &wheel = win->runtime->modifier_wheel;
+   bScreen *screen = WM_window_get_active_screen(win);
+-  if (!wheel.enabled || !screen) {
++  if (!wheel.enabled || wheel_hidden_by_keyboard() || !screen) {
+     return;
+   }
+ 
+@@ -501,7 +518,7 @@ static void wheel_draw_button(const Wheel &wheel, const Button button, const int
+ void wm_modifier_wheel_draw(wmWindow *win)
+ {
+   const Wheel &wheel = win->runtime->modifier_wheel;
+-  if (!wheel.enabled || WM_virtual_keyboard_is_open(win)) {
++  if (!wheel.enabled || wheel_hidden_by_keyboard() || WM_virtual_keyboard_is_open(win)) {
+     return;
+   }
+   wheel_clamp(win);
+@@ -530,7 +547,13 @@ static wmOperatorStatus modifier_wheel_toggle_exec(bContext *C, wmOperator * /*o
+ {
+   wmWindow *win = CTX_wm_window(C);
+   Wheel &wheel = win->runtime->modifier_wheel;
+-  wheel.enabled = !wheel.enabled;
++  if (wheel.enabled && wheel_hidden_by_keyboard()) {
++    show_with_keyboard = true;
++  }
++  else {
++    wheel.enabled = !wheel.enabled;
++    show_with_keyboard = wheel.enabled;
++  }
+   if (!wheel.enabled) {
+     wm_modifier_wheel_release(win, GHOST_ISystem::getSystem()->getMilliSeconds());
+   }

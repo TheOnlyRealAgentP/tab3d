@@ -1,0 +1,166 @@
+Tab3D: Google Play bundle with the runtime files in their own pack, clean packaging, no folder names in shaders
+
+
+diff --git a/build_files/cmake/platform/platform_android_gradle.cmake b/build_files/cmake/platform/platform_android_gradle.cmake
+index f20c2bfd25d8bd98b462eb3db5aae0ee99921d89..8ce740cb7d139071b5eebe7bd09a187c79e1af86 100644
+--- a/build_files/cmake/platform/platform_android_gradle.cmake
++++ b/build_files/cmake/platform/platform_android_gradle.cmake
+@@ -137,24 +137,28 @@ add_custom_target(gradle_stage
+ )
+ add_dependencies(gradle_stage gradle_ensure_install)
+ 
++set(_tab_debuggable false)
+ if(TAB_DEBUGGABLE)
+   set(_tab_debuggable true)
+-else()
+-  set(_tab_debuggable false)
++endif()
++set(_tab_properties
++  "-PtabAppId=${TAB_APP_ID}"
++  "-PtabAppName=${TAB_APP_NAME}"
++  "-PtabIcon=${TAB_ICON}"
++  "-PtabDebuggable=${_tab_debuggable}"
++  "-PblenderVersionName=${_apk_version_name}"
++  "-PblenderVersionCode=${_apk_version_code}"
++  "-PblenderMinSdk=${ANDROID_PLATFORM_LEVEL}"
++  "-PblenderAbi=${ANDROID_ABI}"
++)
++if(NOT TAB_DEBUGGABLE)
+   # The bundle for Google Play, next to the APK.
+-  list(APPEND _gradle_assemble_target bundleRelease)
++  set(_tab_bundle COMMAND "${_gradle_executable}" -p "${_gradle_staging_dir}" bundleRelease -PtabBundle=true ${_tab_properties})
+ endif()
+ 
+ add_custom_target(gradle_assemble
+-  COMMAND "${_gradle_executable}" -p "${_gradle_staging_dir}" ${_gradle_assemble_target}
+-          "-PtabAppId=${TAB_APP_ID}"
+-          "-PtabAppName=${TAB_APP_NAME}"
+-          "-PtabIcon=${TAB_ICON}"
+-          "-PtabDebuggable=${_tab_debuggable}"
+-          "-PblenderVersionName=${_apk_version_name}"
+-          "-PblenderVersionCode=${_apk_version_code}"
+-          "-PblenderMinSdk=${ANDROID_PLATFORM_LEVEL}"
+-          "-PblenderAbi=${ANDROID_ABI}"
++  COMMAND "${_gradle_executable}" -p "${_gradle_staging_dir}" ${_gradle_assemble_target} ${_tab_properties}
++  ${_tab_bundle}
+   COMMAND ${CMAKE_COMMAND} -E echo "APK built: ${_apk_output}"
+   COMMENT "Assembling Blender APK via Gradle"
+   USES_TERMINAL VERBATIM
+@@ -163,6 +167,8 @@ add_dependencies(gradle_assemble gradle_stage)
+ 
+ unset(_apk_version_name)
+ unset(_tab_debuggable)
++unset(_tab_properties)
++unset(_tab_bundle)
+ unset(_apk_version_code)
+ unset(_gradle_source_dir)
+ unset(_android_arch_triple)
+diff --git a/build_files/cmake/platform/platform_android_stage.cmake b/build_files/cmake/platform/platform_android_stage.cmake
+index a7138573fd208fc9c4a43ca390575a2ade19ed11..ea8099e750e8ce03e3dc92367ec06ff9f5140bf7 100644
+--- a/build_files/cmake/platform/platform_android_stage.cmake
++++ b/build_files/cmake/platform/platform_android_stage.cmake
+@@ -43,7 +43,7 @@ get_filename_component(sdk_dir "${ANDROID_NDK_ROOT}/../.." ABSOLUTE)
+ 
+ set(main_dir "${GRADLE_STAGING_DIR}/app/src/main")
+ set(jni_dir "${main_dir}/jniLibs/${ANDROID_ABI}")
+-set(assets_dir "${main_dir}/assets")
++set(assets_dir "${GRADLE_STAGING_DIR}/runtime/src/main/assets")
+ 
+ # The NDK toolchain directory is named after the build host, only the one is ever installed.
+ file(GLOB ndk_toolchain_dirs "${ANDROID_NDK_ROOT}/toolchains/llvm/prebuilt/*")
+@@ -69,7 +69,8 @@ set(copy_excludes
+ 
+ # Clean to ensure no stale added/removed files linger on rebuilds, keep the base ${GRADLE_STAGING_DIR}
+ # to keep the .gradle folder and allow the Gradle project to be incrementally rebuilt.
+-file(REMOVE_RECURSE "${GRADLE_STAGING_DIR}/app/src")
++# Packaging on top of an earlier APK leaves gaps in it, some hundred megabytes in all.
++file(REMOVE_RECURSE "${GRADLE_STAGING_DIR}/app/src" "${GRADLE_STAGING_DIR}/runtime" "${GRADLE_STAGING_DIR}/app/build/outputs" "${GRADLE_STAGING_DIR}/app/build/intermediates/incremental/packageRelease")
+ 
+ # NOTE: `file(COPY)` preserves input permissions, which allows gradlew to stay executable.
+ file(COPY "${GRADLE_SOURCE_DIR}/" DESTINATION "${GRADLE_STAGING_DIR}" ${copy_excludes})
+@@ -169,6 +170,11 @@ file(MAKE_DIRECTORY "${assets_dir}")
+ file(COPY "${install_root}/lib/usd" "${install_root}/lib/materialx" "${install_root}/license"
+   DESTINATION "${INSTALL_TARGET_DIR}/datafiles"
+ )
++# The compiled shaders name the folders of the computer that built them.
++execute_process(
++  COMMAND find "${INSTALL_TARGET_DIR}" -name "*.oso" -exec sed -i "s#/[^ \"]*/intern/cycles/#/blender/intern/cycles/#g;s#/[^ \"]*/lib/android_arm64/#/blender/lib/android_arm64/#g" {} +
++  COMMAND_ERROR_IS_FATAL ANY
++)
+ execute_process(
+   COMMAND ${CMAKE_COMMAND} -E tar cf "${assets_dir}/runtime.zip" --format=zip -- "${install_name}"
+   WORKING_DIRECTORY "${install_root}"
+diff --git a/release/android/app/build.gradle b/release/android/app/build.gradle
+index d0f88a076c37a56cf5946f0ef668a2fd5262f983..2e0ac85832f7bd335d502e4cbf97b3a7d10308a2 100644
+--- a/release/android/app/build.gradle
++++ b/release/android/app/build.gradle
+@@ -37,6 +37,13 @@ android {
+         }
+     }
+ 
++    // A bundle for Google Play has the runtime files in a pack; an APK holds everything itself.
++    if (project.findProperty('tabBundle') == 'true') {
++        assetPacks = [':runtime']
++    } else {
++        sourceSets.main.assets.srcDir '../runtime/src/main/assets'
++    }
++
+     buildFeatures {
+         resValues = true
+     }
+diff --git a/release/android/app/src/main/java/org/blender/blender/SetupActivity.java b/release/android/app/src/main/java/org/blender/blender/SetupActivity.java
+index 082a7c459aa0cf4c6477bbbd3e3d1362583fcfd1..f1ba5a1eaf0ed9250e8ce9b03f009e047db3a44a 100644
+--- a/release/android/app/src/main/java/org/blender/blender/SetupActivity.java
++++ b/release/android/app/src/main/java/org/blender/blender/SetupActivity.java
+@@ -147,10 +147,13 @@ public class SetupActivity extends Activity {
+         /* Before unpacking, as there may not be room for both. Settings live in "home", not here. */
+         deleteRecursive(target);
+ 
+-        long total, done = 0;
++        long total = 130_000_000;
+         try (android.content.res.AssetFileDescriptor fd = activity.getAssets().openFd(RUNTIME_ZIP)) {
+             total = Math.max(1, fd.getLength());
+         }
++        catch (IOException e) {
++            /* Stored compressed, so the size is only known at the end. It is just for the progress bar. */
++        }
+         String root = fresh.getCanonicalPath() + File.separator;
+         byte[] buffer = new byte[1 << 16];
+         try (CountingStream raw = new CountingStream(activity.getAssets().open(RUNTIME_ZIP));
+diff --git a/release/android/gradle.properties b/release/android/gradle.properties
+index dc211eb1702747562bdfe0b0c167bc44ffa8a511..53425871ee47b19f1d4727f8bd1a4d778610115f 100644
+--- a/release/android/gradle.properties
++++ b/release/android/gradle.properties
+@@ -6,3 +6,6 @@ org.gradle.configuration-cache=true
+ # Specifies the JVM arguments used for the daemon process.
+ # The setting is particularly useful for tweaking memory settings.
+ org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
++
++# Free the memory soon after a build, not after three hours.
++org.gradle.daemon.idletimeout=300000
+diff --git a/release/android/runtime/build.gradle b/release/android/runtime/build.gradle
+new file mode 100644
+index 0000000000000000000000000000000000000000..3108d2071732c1d8a51f00d6ebf1c287667ffe41
+--- /dev/null
++++ b/release/android/runtime/build.gradle
+@@ -0,0 +1,11 @@
++// The runtime files as an asset pack. Install-time packs come with the app and are read like its own assets.
++plugins {
++    id 'com.android.asset-pack'
++}
++
++assetPack {
++    packName = 'runtime'
++    dynamicDelivery {
++        deliveryType = 'install-time'
++    }
++}
+diff --git a/release/android/settings.gradle b/release/android/settings.gradle
+index 628e5d32cdd89b8275e69d8249fb741519475619..b918ab4b9ea04a6473bd07f5d3e8c9ea6718caf3 100644
+--- a/release/android/settings.gradle
++++ b/release/android/settings.gradle
+@@ -1,2 +1,4 @@
+ rootProject.name = 'Tab3D'
+ include ':app'
++// Google Play takes at most 200 MB in the app itself, so the runtime files go beside it.
++include ':runtime'
