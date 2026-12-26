@@ -1,0 +1,310 @@
+Tab3D: one window per app, no crash with files that have several, safe clip distances
+
+- Android shows a single window: refuse a second one and hide the entries for it
+- activate the GPU context again when another window can't be made
+- the outliner survives being searched before it was drawn
+- start emulated clip distances at 1.0, Mali has none of its own
+
+
+diff --git a/intern/ghost/intern/GHOST_SystemSDL.cc b/intern/ghost/intern/GHOST_SystemSDL.cc
+index bbb5c9fb927ea4e520e8dac1e454ee077d80f69c..29600792b471766cb061c0b29c0a652216d5549e 100644
+--- a/intern/ghost/intern/GHOST_SystemSDL.cc
++++ b/intern/ghost/intern/GHOST_SystemSDL.cc
+@@ -170,6 +170,14 @@ GHOST_IWindow *GHOST_SystemSDL::createWindow(const char *title,
+                                              const bool /*is_dialog*/,
+                                              const GHOST_IWindow *parent_window)
+ {
++#ifdef __ANDROID__
++  /* An app has a single native window here. A second one can never be shown, so say so at once:
++   * the caller then does without it, also for the further windows of a file made on a desktop. */
++  if (!window_manager_->getWindows().empty()) {
++    return nullptr;
++  }
++#endif
++
+   GHOST_WindowSDL *window = nullptr;
+ 
+   const GHOST_ContextParams context_params = GHOST_CONTEXT_PARAMS_FROM_GPU_SETTINGS(gpu_settings);
+diff --git a/intern/ghost/intern/GHOST_WindowSDL.cc b/intern/ghost/intern/GHOST_WindowSDL.cc
+index 4ed63597dbe1e7f83c5664294e93c18738a281e4..9d15a09665d9a522a34014f71f5caaa991076a0f 100644
+--- a/intern/ghost/intern/GHOST_WindowSDL.cc
++++ b/intern/ghost/intern/GHOST_WindowSDL.cc
+@@ -56,9 +56,11 @@ GHOST_WindowSDL::GHOST_WindowSDL(GHOST_SystemSDL *system,
+ 
+   /* creating the window _must_ come after setting attributes */
+   sdl_win_ = SDL_CreateWindow(title, width, height, window_flags);
+-  if (sdl_win_) {
+-    SDL_SetWindowPosition(sdl_win_, left, top);
++  if (!sdl_win_) {
++    /* Without a window there is nothing to draw on, #getValid reports it. */
++    return;
+   }
++  SDL_SetWindowPosition(sdl_win_, left, top);
+ 
+   /* now set up the rendering context. */
+   if (setDrawingContextType(type) == GHOST_kSuccess) {
+diff --git a/scripts/startup/bl_ui/space_info.py b/scripts/startup/bl_ui/space_info.py
+index f36d2e29c22a5f47c21ac22cedfe35a7d2f4d165..67b2c755b2c110e68714a722831d2e9bfe9e059b 100644
+--- a/scripts/startup/bl_ui/space_info.py
++++ b/scripts/startup/bl_ui/space_info.py
+@@ -2,6 +2,7 @@
+ #
+ # SPDX-License-Identifier: GPL-2.0-or-later
+ 
++import sys
+ from bpy.types import Header, Menu
+ 
+ from bpy.app.translations import contexts as i18n_contexts
+@@ -87,7 +88,8 @@ class INFO_MT_area(Menu):
+         else:
+             layout.operator("screen.screen_full_area", text="Maximize Area")
+         layout.operator("screen.screen_full_area", text="Focus Mode").use_hide_panels = True
+-        layout.operator("screen.area_dupli")
++        if not hasattr(sys, "getandroidapilevel"):
++            layout.operator("screen.area_dupli")
+ 
+         layout.separator()
+ 
+diff --git a/scripts/startup/bl_ui/space_topbar.py b/scripts/startup/bl_ui/space_topbar.py
+index 4bb863f2a85c0096c53b422ccfdbf70c29f01986..11f8df781a8d398d6214ef0d228a34d0c9c3fc9f 100644
+--- a/scripts/startup/bl_ui/space_topbar.py
++++ b/scripts/startup/bl_ui/space_topbar.py
+@@ -669,10 +669,12 @@ class TOPBAR_MT_window(Menu):
+ 
+         layout = self.layout
+ 
+-        layout.operator("wm.window_new")
+-        layout.operator("wm.window_new_main")
++        # An app has a single window on Android.
++        if not hasattr(sys, "getandroidapilevel"):
++            layout.operator("wm.window_new")
++            layout.operator("wm.window_new_main")
+ 
+-        layout.separator()
++            layout.separator()
+ 
+         layout.operator("wm.window_fullscreen_toggle", icon='FULLSCREEN_ENTER')
+ 
+diff --git a/source/blender/editors/render/render_view.cc b/source/blender/editors/render/render_view.cc
+index 2872e1ffcc2b5f4f6abce0dd000e589fafde8dd0..2e90b0b2f744fb5cae0382339e50b80413322c7b 100644
+--- a/source/blender/editors/render/render_view.cc
++++ b/source/blender/editors/render/render_view.cc
+@@ -138,11 +138,20 @@ ScrArea *render_view_open(bContext *C, int mx, int my, ReportList *reports)
+   SpaceImage *sima;
+   bool area_was_image = false;
+ 
+-  if (U.render_display_type == USER_RENDER_DISPLAY_NONE) {
++#ifdef __ANDROID__
++  /* There is no second window, so a preference that asks for one means the whole screen. */
++  const int display_type = U.render_display_type == USER_RENDER_DISPLAY_WINDOW ?
++                               USER_RENDER_DISPLAY_SCREEN :
++                               U.render_display_type;
++#else
++  const int display_type = U.render_display_type;
++#endif
++
++  if (display_type == USER_RENDER_DISPLAY_NONE) {
+     return nullptr;
+   }
+ 
+-  if (U.render_display_type == USER_RENDER_DISPLAY_WINDOW) {
++  if (display_type == USER_RENDER_DISPLAY_WINDOW) {
+     int sizex, sizey;
+     BKE_render_resolution(&scene->r, false, &sizex, &sizey);
+ 
+@@ -198,7 +207,7 @@ ScrArea *render_view_open(bContext *C, int mx, int my, ReportList *reports)
+       sima->flag |= SI_PREVSPACE;
+     }
+   }
+-  else if (U.render_display_type == USER_RENDER_DISPLAY_SCREEN) {
++  else if (display_type == USER_RENDER_DISPLAY_SCREEN) {
+     area = CTX_wm_area(C);
+ 
+     /* If the active screen is already in full-screen mode, skip this and
+diff --git a/source/blender/editors/screen/screen_ops.cc b/source/blender/editors/screen/screen_ops.cc
+index 05935e38d5b8eec190498b6cd1aedc76b7f601e4..301fe8df4c0e977a3bac19d62a8e3dc7d63c81aa 100644
+--- a/source/blender/editors/screen/screen_ops.cc
++++ b/source/blender/editors/screen/screen_ops.cc
+@@ -1775,6 +1775,10 @@ static wmOperatorStatus area_dupli_invoke(bContext *C, wmOperator *op, const wmE
+ 
+ static bool area_dupli_poll(bContext *C)
+ {
++#ifdef __ANDROID__
++  CTX_wm_operator_poll_msg_set(C, "Android shows one window per app");
++  return false;
++#endif
+   if (!ED_operator_areaactive(C)) {
+     return false;
+   }
+@@ -5348,7 +5352,9 @@ static void screen_area_touch_menu_create(bContext *C, ScrArea *area)
+   ptr = layout.op("SCREEN_OT_screen_full_area", IFACE_("Focus Mode"), ICON_NONE);
+   RNA_boolean_set(&ptr, "use_hide_panels", true);
+ 
++#ifndef __ANDROID__ /* Only one window. */
+   layout.op("SCREEN_OT_area_dupli", std::nullopt, ICON_NONE);
++#endif
+   layout.separator();
+   layout.op("SCREEN_OT_area_close", IFACE_("Close Area"), ICON_X);
+ 
+@@ -5447,6 +5453,7 @@ static wmOperatorStatus area_join_modal(bContext *C, wmOperator *op, const wmEve
+           return OPERATOR_CANCELLED;
+         }
+         if (jd->sa1 && !jd->sa2) {
++#ifndef __ANDROID__ /* There is no second window to go to, and the editor would only be closed. */
+           /* Break out into new window if we are really outside the source window bounds. */
+           if (event->xy[0] < 0 || event->xy[0] > jd->win1->sizex || event->xy[1] < 1 ||
+               event->xy[1] > jd->win1->sizey)
+@@ -5465,6 +5472,7 @@ static wmOperatorStatus area_join_modal(bContext *C, wmOperator *op, const wmEve
+               }
+             }
+           }
++#endif
+         }
+         else if (jd->sa1 && jd->sa1 == jd->sa2) {
+           /* Same area so split. */
+@@ -6246,7 +6254,9 @@ static void screen_area_menu_items(ScrArea *area, ui::Layout &layout)
+     RNA_boolean_set(&ptr, "use_hide_panels", true);
+   }
+ 
++#ifndef __ANDROID__ /* Only one window. */
+   layout.op("SCREEN_OT_area_dupli", std::nullopt, ICON_NONE);
++#endif
+   layout.separator();
+   layout.op("SCREEN_OT_area_close", std::nullopt, ICON_X);
+ }
+diff --git a/source/blender/editors/space_outliner/outliner_query.cc b/source/blender/editors/space_outliner/outliner_query.cc
+index d366645bd431c1be6660e3751607b33530628d93..ab119565e2cec6cba98d83f2cca9058f3d7d08db 100644
+--- a/source/blender/editors/space_outliner/outliner_query.cc
++++ b/source/blender/editors/space_outliner/outliner_query.cc
+@@ -19,6 +19,10 @@ namespace blender::ed::outliner {
+ 
+ bool outliner_shows_mode_column(const SpaceOutliner &space_outliner)
+ {
++  if (!space_outliner.runtime->tree_display) {
++    /* A click can come before the tree is built, which happens when the region is drawn. */
++    return false;
++  }
+   const AbstractTreeDisplay &tree_display = *space_outliner.runtime->tree_display;
+ 
+   return tree_display.supports_mode_column() && (space_outliner.flag & SO_MODE_COLUMN);
+diff --git a/source/blender/editors/space_outliner/outliner_tree.cc b/source/blender/editors/space_outliner/outliner_tree.cc
+index 181b50c770e6ba88bdb59f0c5c047f8aedd5d141..d795e7a17f0cb005fbecfe6990afb6f8237bb99e 100644
+--- a/source/blender/editors/space_outliner/outliner_tree.cc
++++ b/source/blender/editors/space_outliner/outliner_tree.cc
+@@ -1234,10 +1234,8 @@ void outliner_build_tree(Main *mainvar,
+   }
+   space_outliner->storeflag &= ~SO_TREESTORE_REBUILD;
+ 
+-  if (region->runtime->do_draw & RGN_DRAW_NO_REBUILD) {
+-    BLI_assert_msg(space_outliner->runtime->tree_display != nullptr,
+-                   "Skipping rebuild before tree was built properly, a full redraw should be "
+-                   "triggered instead");
++  /* The first draw always builds the tree, even when only a redraw was asked for. */
++  if ((region->runtime->do_draw & RGN_DRAW_NO_REBUILD) && space_outliner->runtime->tree_display) {
+     return;
+   }
+ 
+diff --git a/source/blender/editors/space_outliner/outliner_utils.cc b/source/blender/editors/space_outliner/outliner_utils.cc
+index ea4585dcff1467834ba552a3b635109f823c3ba2..5ee96a234c2e61ba019bd716727beb8e4e136df6 100644
+--- a/source/blender/editors/space_outliner/outliner_utils.cc
++++ b/source/blender/editors/space_outliner/outliner_utils.cc
+@@ -487,7 +487,9 @@ void outliner_tag_redraw_avoid_rebuild_on_open_change(const SpaceOutliner *space
+                                                       ARegion *region)
+ {
+   /* Avoid rebuild if possible. */
+-  if (space_outliner->runtime->tree_display->is_lazy_built()) {
++  if (space_outliner->runtime->tree_display &&
++      space_outliner->runtime->tree_display->is_lazy_built())
++  {
+     ED_region_tag_redraw(region);
+   }
+   else {
+diff --git a/source/blender/gpu/vulkan/vk_shader.cc b/source/blender/gpu/vulkan/vk_shader.cc
+index 87ceb50a1505bc97b51283941aeb7efec4d872b1..df4dc66e440cc3d7d124b354cc44f2a4a045728e 100644
+--- a/source/blender/gpu/vulkan/vk_shader.cc
++++ b/source/blender/gpu/vulkan/vk_shader.cc
+@@ -867,6 +867,9 @@ std::string VKShader::vertex_interface_declare(const shader::ShaderCreateInfo &i
+   if (uses_clip_distances && !extensions.shader_clip_distance) {
+     ss << "layout(location=" << location << ") out float vk_ClipDistance[6];\n";
+     pre_main += "#define gl_ClipDistance vk_ClipDistance\n";
++    /* A shader can declare the clip distances and leave them unwritten. The fragment stage would
++     * then discard on undefined values. */
++    pre_main += "  for (int i = 0; i < 6; i++) { vk_ClipDistance[i] = 1.0; }\n";
+     location += 6;
+   }
+ 
+diff --git a/source/blender/windowmanager/intern/wm_draw.cc b/source/blender/windowmanager/intern/wm_draw.cc
+index f9b689202d5d67ac9fee9eabca8d56272d933eaf..405b61db063eace4855c3d12006c7fefee0244cd 100644
+--- a/source/blender/windowmanager/intern/wm_draw.cc
++++ b/source/blender/windowmanager/intern/wm_draw.cc
+@@ -796,7 +796,11 @@ static void wm_draw_region_buffer_create(Scene *scene,
+                                                      true,
+                                                      nullptr);
+       if (!offscreen) {
+-        WM_global_report(RPT_ERROR, "Region could not be drawn!");
++        WM_global_reportf(RPT_ERROR,
++                          "Region could not be drawn! (kind %d, %d x %d)",
++                          int(region->regiontype),
++                          int(region->winx),
++                          int(region->winy));
+         return;
+       }
+ 
+diff --git a/source/blender/windowmanager/intern/wm_operators.cc b/source/blender/windowmanager/intern/wm_operators.cc
+index c1b824e86fbfa7ddecfdc74de6fcc65426851f00..edbaf000bb3704f05648ee293fcaf569c8b51dd8 100644
+--- a/source/blender/windowmanager/intern/wm_operators.cc
++++ b/source/blender/windowmanager/intern/wm_operators.cc
+@@ -2526,6 +2526,15 @@ static void WM_OT_window_close(wmOperatorType *ot)
+   ot->poll = WM_operator_winactive;
+ }
+ 
++#ifdef __ANDROID__
++/** An app has a single window there. */
++static bool wm_window_new_android_poll(bContext *C)
++{
++  CTX_wm_operator_poll_msg_set(C, "Android shows one window per app");
++  return false;
++}
++#endif
++
+ static void WM_OT_window_new(wmOperatorType *ot)
+ {
+   ot->name = "New Window";
+@@ -2533,7 +2542,11 @@ static void WM_OT_window_new(wmOperatorType *ot)
+   ot->description = "Create a new window";
+ 
+   ot->exec = wm_window_new_exec;
++#ifdef __ANDROID__
++  ot->poll = wm_window_new_android_poll;
++#else
+   ot->poll = wm_operator_winactive_not_full;
++#endif
+ }
+ 
+ static void WM_OT_window_new_main(wmOperatorType *ot)
+@@ -2543,7 +2556,11 @@ static void WM_OT_window_new_main(wmOperatorType *ot)
+   ot->description = "Create a new main window with its own workspace and scene selection";
+ 
+   ot->exec = wm_window_new_main_exec;
++#ifdef __ANDROID__
++  ot->poll = wm_window_new_android_poll;
++#else
+   ot->poll = wm_operator_winactive_normal;
++#endif
+ }
+ 
+ #ifdef __ANDROID__
+diff --git a/source/blender/windowmanager/intern/wm_window.cc b/source/blender/windowmanager/intern/wm_window.cc
+index 21187c6f47f398bdd908b3a8406d950fd5cfbbcd..d2314bcc9e6d67aee822ff3689b7a7800ff0a726 100644
+--- a/source/blender/windowmanager/intern/wm_window.cc
++++ b/source/blender/windowmanager/intern/wm_window.cc
+@@ -1142,7 +1142,8 @@ static void wm_window_ghostwindow_add(wmWindowManager *wm,
+   }
+   else {
+     if (prev_windrawable != nullptr) {
+-      wm_window_set_drawable(wm, prev_windrawable, false);
++      /* Clearing the drawable above turned its GPU context off, so it has to be activated again. */
++      wm_window_set_drawable(wm, prev_windrawable, true);
+     }
+   }
+ }

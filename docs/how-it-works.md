@@ -80,7 +80,25 @@ On Android the same C++ type in two libraries counts as two different types unle
 took values from Blender for unknown types and dropped them, so files were written without them. The patch
 exports those records from Blender, and the libraries use the same ones.
 
-## 6. Tests
+## 6. Mali graphics chips
+
+Shaders can cut away what lies outside a box, but Mali chips don't offer that, so Blender imitates it. A shader that never
+sets the distance left it at a random value, and whole pieces of the model were missing. Now it starts at "keep":
+
+```cpp
+// source/blender/gpu/vulkan/vk_shader.cc
+pre_main += "  for (int i = 0; i < 6; i++) { vk_ClipDistance[i] = 1.0; }\n";
+```
+
+In 5.2 the light of the world often came out pink, green or blue on the same chip. It stopped with the pool that lets
+textures share memory switched off, so it is off on Android:
+
+```cpp
+// source/blender/gpu/vulkan/vk_backend.cc (LTS)
+GCaps.texture_pool_workaround = true;
+```
+
+## 7. Tests
 
 `tests/torture.sh` puts an installed app through what tablets do to it: turning, split screen, text sizes, other
 languages, low memory, screen off, and thousands of random touches. It reports every crash and freeze.

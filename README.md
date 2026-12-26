@@ -31,7 +31,9 @@ Added for tablets:
 | Trackpad and mouse wheel | Smooth scrolling and pinch |
 | Size of buttons and text | Taken from the screen's real size at the first start |
 | Ctrl, Shift and Alt without a keyboard | A small wheel on the screen, hidden while a keyboard is attached |
-| 120 Hz screens, Samsung DeX, resizable windows | Built in. Windows are tested on an emulator; 120 Hz and DeX still need a real tablet |
+| 120 Hz screens | Asks for the fastest rate. A small scene turns at 62 to 71 frames a second on a Galaxy Tab S11 Ultra |
+| Split screen and resizable windows | Tested on an emulator. Samsung DeX should work the same way but isn't tested yet |
+| Files saved with several windows | Open in one window, since an Android app has only one |
 | Your files | Opens and saves .blend files in your own folders, and opens them from a file manager |
 
 Not in it yet: rendering on the graphics chip with Cycles (it renders on the processor), and in the 5.4 version the
