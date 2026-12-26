@@ -1,0 +1,42 @@
+EEVEE: Shadow: start every shadow update with an empty render map
+
+Backport of c394b602b67 (Clément Foucault, #163758) from the development version. Without it
+old entries of the map send depth to pages of other views. On ARM Mali that made false shadows
+in 17 of 18 pictures of a test scene, now in none.
+
+
+diff --git a/source/blender/draw/engines/eevee/eevee_shadow.cc b/source/blender/draw/engines/eevee/eevee_shadow.cc
+index c33ac25c9aa4b846c6d6ad74523a383cacc28fb8..47364ae424924c3d04a83f013b51380ffd3b3750 100644
+--- a/source/blender/draw/engines/eevee/eevee_shadow.cc
++++ b/source/blender/draw/engines/eevee/eevee_shadow.cc
+@@ -1346,6 +1346,7 @@ void ShadowModule::render(View &view, int2 extent)
+     GPU_debug_group_begin("Shadow");
+     {
+       GPU_uniformbuf_clear_to_zero(shadow_multi_view_.matrices_ubo_get());
++      GPU_storagebuf_clear(render_map_buf_, 0xFFFFFFFFu);
+ 
+       inst_.manager->submit(tilemap_setup_ps_, view);
+       if (loop_count == 0) {
+diff --git a/source/blender/draw/engines/eevee/shaders/eevee_shadow_tilemap_finalize.bsl.hh b/source/blender/draw/engines/eevee/shaders/eevee_shadow_tilemap_finalize.bsl.hh
+index a12264626251132c3409e73a3feac8994caece9e..980b9cbfac395815dbf2ed242038d649ad6b077a 100644
+--- a/source/blender/draw/engines/eevee/shaders/eevee_shadow_tilemap_finalize.bsl.hh
++++ b/source/blender/draw/engines/eevee/shaders/eevee_shadow_tilemap_finalize.bsl.hh
+@@ -253,13 +253,11 @@ void rendermap_finalize_main([[resource_table]] RendermapFinalize &srt,
+     int lod_res = SHADOW_TILEMAP_RES >> lod;
+     int2 relative_tile_co = (viewport_tile_co + lod_res) % lod_res;
+     if (all(lessThan(relative_tile_co, viewport_size))) {
+-      bool do_page_render = tile.is_used && tile.do_update;
+-      uint page_packed = shadow_page_pack(tile.page);
+-      /* Add page to render map. */
+-      int render_page_index = shadow_render_page_index_get(view_index, relative_tile_co);
+-      srt.render_map_buf[render_page_index] = do_page_render ? page_packed : 0xFFFFFFFFu;
+-
+-      if (do_page_render) {
++      if (tile.is_used && tile.do_update) {
++        uint page_packed = shadow_page_pack(tile.page);
++        /* Add page to render map. */
++        int render_page_index = shadow_render_page_index_get(view_index, relative_tile_co);
++        srt.render_map_buf[render_page_index] = page_packed;
+         /* Add page to clear dispatch. */
+         uint page_index = atomicAdd(srt.clear_dispatch_buf.num_groups_z, 1u);
+         /* Add page to tile processing. */

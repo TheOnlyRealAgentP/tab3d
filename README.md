@@ -13,9 +13,13 @@ Two apps are built from the same scripts, and both can be installed side by side
 Blender's source is not copied into this repository. `scripts/fetch.sh` downloads it at the exact commit in
 [versions.env](versions.env), and everything changed for Android is in [patches/](patches).
 
-![Tab3D LTS after its first start](docs/images/tab3d-lts-first-start.jpg)
+![An island with a lighthouse in Tab3D LTS](docs/images/tab3d-lts-layout.jpg)
 
-*Tab3D LTS on an emulated 11-inch tablet, installed from the package for Google Play. All pictures are real screenshots.*
+*Tab3D LTS on a Galaxy Tab S11 Ultra. The scene is made by [one script](store/scene/island.py).*
+
+![The trees of the island in geometry nodes](docs/images/tab3d-geometry-nodes.jpg)
+
+*Tab3D on the same tablet: geometry nodes place the trees. All pictures are real screenshots.*
 
 ## What is in it
 

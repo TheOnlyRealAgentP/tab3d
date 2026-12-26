@@ -98,6 +98,15 @@ textures share memory switched off, so it is off on Android:
 GCaps.texture_pool_workaround = true;
 ```
 
+Shadows are drawn in small tiles, and a table says which tile goes where. 5.2 left old entries in it, so one light level
+wrote into the tiles of another and whole areas lost their sun: 17 of 18 pictures of the island were wrong. The
+development version already empties the table first, and the LTS now does too:
+
+```cpp
+// source/blender/draw/engines/eevee/eevee_shadow.cc (LTS)
+GPU_storagebuf_clear(render_map_buf_, 0xFFFFFFFFu);
+```
+
 ## 7. Tests
 
 `tests/torture.sh` puts an installed app through what tablets do to it: turning, split screen, text sizes, other
